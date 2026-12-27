@@ -604,7 +604,7 @@ async function scanThreads({ all = false } = {}) {
   try {
     if (!all) setInternalState(key, (cursor + 1) % terms.length);
     const results = await searchBatch(selected, keyword => searchOmkar(base, keyword), 3, {
-      stopOnError: message => /HTTP 500.*(?:ThreadsUpstreamError|search\/posts).*returned no data/i.test(message)
+      stopOnError: message => /HTTP (?:500|502).*(?:ThreadsUpstreamError|search\/posts).*returned no data/i.test(message)
     });
     const failures = results.filter(r => r.error).map(r => ({ keyword: r.keyword, error: r.error }));
     const skipped = results.filter(r => r.skipped).length;
