@@ -50,7 +50,19 @@ const MOTION_CLIENT_SEARCH_TERMS = [
   'рекламный ролик',
   'персонажная анимация',
   'LED экран',
-  'моушн дизайн'
+  'моушн дизайн',
+  'motion designer',
+  'моушен дизайнер',
+  'моушн анимация',
+  '3D анимация для бизнеса',
+  '2D моушн',
+  'анимация персонажей',
+  '3D ролик',
+  'рекламная анимация',
+  'анимация для экрана',
+  'ИИ видео',
+  'нейроролик',
+  'анимация логотипа'
 ];
 const MIN_LEAD_BUDGET_RUB = 30000;
 const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Moscow';
