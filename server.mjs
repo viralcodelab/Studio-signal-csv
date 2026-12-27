@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { VIDEO_PROSPECT_TERMS, classifyVideoProspect } from './lead-rules.mjs';
+import { VIDEO_PROSPECT_TERMS } from './lead-rules.mjs';
+import { prospectPrompt, parseProspectReviews } from './prospect-ai.mjs';
 import { omkarPosts, searchUrl } from './omkar.mjs';
 import { searchBatch } from './omkar-batch.mjs';
 
@@ -274,6 +275,9 @@ function publicConnection(provider) {
 }
 
 function aiProviderStatus() {
+  if (process.env.GROQ_API_KEY) {
+    return { configured: true, provider: 'Groq', model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant', free: false };
+  }
   if (process.env.OPENROUTER_API_KEY) {
     const model = process.env.OPENROUTER_MODEL || OPENROUTER_DEFAULT_MODEL;
     return { configured: true, provider: 'OpenRouter', model, free: model.endsWith(':free') };
@@ -436,14 +440,47 @@ function extractQualification(text, timestamp) {
   if (!timingMatch) missing.push('сроки не указаны');
   return { score, need: needMatch?.[0] || '', budget: budgetMatch?.label || '', timing: timingMatch?.[0] || '', reason: `${freshness ? 'свежий пост' : 'старый пост'}; ${missing.length ? `уточнить: ${missing.join(', ')}` : 'задача, бюджет и сроки указаны'}`, needsHuman: missing.length > 0 };
 }
-function addLead(item, platform = 'threads', kind = 'orders') {
+db.exec(`CREATE TABLE IF NOT EXISTS prospect_ai_reviews (
+  text_hash TEXT PRIMARY KEY, review TEXT NOT NULL, created_at TEXT NOT NULL
+)`);
+const PROSPECT_REVIEW_VERSION = 'v1';
+function prospectHash(text) {
+  return crypto.createHash('sha256').update(PROSPECT_REVIEW_VERSION + '|' + normalizeText(text)).digest('hex');
+}
+async function reviewProspects(posts) {
+  if (!posts.length) return new Map();
+  if (!aiProviderStatus().configured) throw new Error('Для проверки предложений видео подключите ИИ в настройках Railway.');
+  const reviews = new Map(), pending = new Map();
+  for (const post of posts) {
+    const hash = prospectHash(post.text);
+    const cached = stmt('SELECT review FROM prospect_ai_reviews WHERE text_hash=?').get(hash);
+    if (cached) reviews.set(post, JSON.parse(cached.review));
+    else {
+      if (!pending.has(hash)) pending.set(hash, []);
+      pending.get(hash).push(post);
+    }
+  }
+  const groups = [...pending.entries()];
+  for (let i = 0; i < groups.length; i += 8) {
+    const batch = groups.slice(i, i + 8);
+    const output = await generateText(prospectPrompt(batch.map(([, items]) => items[0])), 1400);
+    const verdicts = parseProspectReviews(output, batch.length);
+    for (let j = 0; j < batch.length; j++) {
+      const [hash, items] = batch[j], verdict = verdicts[j];
+      stmt('INSERT OR REPLACE INTO prospect_ai_reviews(text_hash,review,created_at) VALUES(?,?,?)').run(hash, JSON.stringify(verdict), now());
+      for (const post of items) reviews.set(post, verdict);
+    }
+  }
+  return reviews;
+}
+function addLead(item, platform = 'threads', kind = 'orders', aiReview = null) {
   const text = item.text || '';
   const dedupe = crypto.createHash('sha256').update(`${String(item.username || '').toLowerCase()}|${normalizeText(text)}`).digest('hex');
   const q = extractQualification(text, item.timestamp);
   if (stmt('SELECT 1 FROM dismissed_leads WHERE platform=? AND (external_id=? OR dedupe_key=?)').get(platform, String(item.id || ''), dedupe)) return { added: false, status: 'dismissed' };
   const id = uuid();
   const sensitive = /медицин|лечени|диагноз|болезн|кредит|ипотек|долг|инвести|юрид|адвокат|преступлен|судеб|психолог|насили|дискримин|увольн|пособи/i.test(text);
-  const prospect = kind === 'prospects' ? classifyVideoProspect(text) : null;
+  const prospect = kind === 'prospects' ? (aiReview?.accept ? { score: aiReview.score, reason: 'Проверено ИИ: ' + aiReview.reason } : null) : null;
   if (kind === 'prospects' && !prospect) return { added: false, status: 'rejected' };
   const status = kind === 'prospects' || q.needsHuman || sensitive ? 'needs_review' : 'new';
   const reason = prospect?.reason || (sensitive ? `${q.reason}; чувствительная тема — проверка человеком` : q.reason);
@@ -451,11 +488,15 @@ function addLead(item, platform = 'threads', kind = 'orders') {
   const result = stmt(`INSERT OR IGNORE INTO leads(id,platform,external_id,dedupe_key,username,text,permalink,created_at,status,score,reason,need,budget,timing,updated_at,kind)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, platform, String(item.id || id), dedupe, item.username || '', text,
       item.permalink || '', item.timestamp || now(), status, score, reason, prospect ? 'Предложить рекламное видео' : q.need, prospect ? '' : q.budget, prospect ? '' : q.timing, now(), kind);
+  if (!result.changes && prospect) {
+    stmt("UPDATE leads SET reason=?,score=? WHERE platform=? AND kind='prospects' AND (external_id=? OR dedupe_key=?)")
+      .run(reason, score, platform, String(item.id || ''), dedupe);
+  }
   return result.changes ? { added: true, status, score } : { added: false, status: 'duplicate' };
 }
 function qualifiedLeadRows() {
   return stmt("SELECT * FROM leads ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'needs_review' THEN 1 ELSE 2 END,score DESC,created_at DESC")
-    .all().filter(lead => lead.kind === 'prospects' ? Boolean(classifyVideoProspect(lead.text)) : isVideoEditingRequest(lead.text))
+    .all().filter(lead => lead.kind === 'prospects' ? String(lead.reason).startsWith('Проверено ИИ: ') : isVideoEditingRequest(lead.text))
     .map(lead => ({ ...lead, budget: lead.kind === 'prospects' ? '' : rubleBudget(lead.text)?.label || '' }));
 }
 
@@ -562,9 +603,12 @@ async function scanThreads({ all = false } = {}) {
   omkarScanInProgress = true;
   try {
     if (!all) setInternalState(key, (cursor + 1) % terms.length);
-    const results = await searchBatch(selected, keyword => searchOmkar(base, keyword), 3);
+    const results = await searchBatch(selected, keyword => searchOmkar(base, keyword), 3, {
+      stopOnError: message => /HTTP 500.*(?:ThreadsUpstreamError|search\/posts).*returned no data/i.test(message)
+    });
     const failures = results.filter(r => r.error).map(r => ({ keyword: r.keyword, error: r.error }));
-    if (failures.length === results.length) throw new Error(failures[0].error);
+    const skipped = results.filter(r => r.skipped).length;
+    if (failures.length && failures.length + skipped === results.length) throw new Error(failures[0].error);
     const unique = new Map();
     let repeated = 0;
     for (const result of results) {
@@ -576,20 +620,26 @@ async function scanThreads({ all = false } = {}) {
     const own = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
     let added = 0, rejected = 0, duplicates = repeated;
     const newLeads = [];
+    const candidates = [];
     for (const post of unique.values()) {
       if ((own?.username && post.username.toLowerCase() === String(own.username).toLowerCase()) ||
           !post.timestamp || Date.parse(post.timestamp) < Date.now() - 7 * 86400_000 ||
-          (mode === 'prospects' ? !classifyVideoProspect(post.text) : !isVideoEditingRequest(post.text))) {
+          (mode === 'orders' && !isVideoEditingRequest(post.text))) {
         rejected++; continue;
       }
-      const result = addLead(post, 'threads', mode);
+      candidates.push(post);
+    }
+    const reviews = mode === 'prospects' ? await reviewProspects(candidates) : new Map();
+    for (const post of candidates) {
+      if (mode === 'prospects' && !reviews.get(post)?.accept) { rejected++; continue; }
+      const result = addLead(post, 'threads', mode, reviews.get(post));
       if (result.added) { added++; newLeads.push(post); }
       else duplicates++;
     }
     const keyword = all ? 'все фразы' : selected[0];
-    addEvent('threads_scan', 'Omkar; режим: ' + mode + '; запросов: ' + selected.length + '; ошибок: ' + failures.length + '; получено уникальных: ' + unique.size + '; новых: ' + added + '; отсеяно: ' + rejected + '; дубли: ' + duplicates);
+    addEvent('threads_scan', 'Omkar; режим: ' + mode + '; запросов: ' + (selected.length - skipped) + '; пропущено из-за сбоя: ' + skipped + '; ошибок: ' + failures.length + '; получено уникальных: ' + unique.size + '; новых: ' + added + '; отсеяно: ' + rejected + '; дубли: ' + duplicates);
     for (const failure of failures) addEvent('omkar_query_error', failure.keyword + ': ' + failure.error);
-    return { added, rejected, duplicates, received: unique.size, newLeads, searched: selected.length, failures, keyword };
+    return { added, rejected, duplicates, received: unique.size, newLeads, searched: selected.length - skipped, skipped, failures, keyword };
   } finally { omkarScanInProgress = false; }
 }
 
@@ -1130,9 +1180,10 @@ async function api(req, res, url) {
     if (!posts.length) throw new Error('В JSON не найдены посты формата Omkar');
     const kind = body.kind === 'prospects' ? 'prospects' : 'orders';
     let added = 0, rejected = 0, duplicates = 0;
+    const reviews = kind === 'prospects' ? await reviewProspects(posts) : new Map();
     for (const post of posts) {
       if (kind === 'orders' && !isVideoEditingRequest(post.text)) { rejected++; continue; }
-      const result = addLead(post, 'omkar', kind);
+      const result = addLead(post, 'omkar', kind, reviews.get(post));
       if (result.added) added++;
       else if (result.status === 'rejected') rejected++;
       else duplicates++;
