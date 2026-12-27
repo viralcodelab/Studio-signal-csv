@@ -5,18 +5,17 @@ export function renderOverview({ state, esc, relative, fmt, badge, pageHeader })
   const pending = leads.filter(l => ['new','needs_review','draft_reply'].includes(l.status));
   const list = rows => {
     if (!rows.length) return '<div class="empty-state"><div class="empty-icon">◎</div><b>Записей пока нет</b><p>Запустите поиск в разделе «Лиды».</p></div>';
-    return '<div class="overview-lead-list" tabindex="0">' + [...rows].sort((a,b) => new Date(b.created_at)-new Date(a.created_at)).map(l =>
+    return '<div class="overview-lead-list" tabindex="0" role="region" aria-label="Список лидов">' + [...rows].sort((a,b) => new Date(b.created_at)-new Date(a.created_at)).map(l =>
       `<button class="overview-lead-row" data-lead="${esc(l.id)}">
         <span class="mini-avatar">${esc((l.username || 'T')[0].toUpperCase())}</span>
         <span class="overview-lead-copy"><b>@${esc(l.username || 'thread-user')}</b><span class="overview-lead-text">${esc(l.text)}</span>
-          ${l.kind === 'prospects' && l.reply_draft ? `<span class="overview-lead-text"><b>Предложение</b> ${esc(l.reply_draft)}</span>` : ''}
           <span class="priority-meta"><span>${esc(relative(l.created_at))}</span><span>${esc(l.kind === 'prospects' ? 'Бюджет неизвестен' : l.budget || 'Бюджет не указан')}</span></span>
         </span>${badge(l.status)}
       </button>`).join('') + '</div>';
   };
-  const card = (title, subtitle, rows) => `<section class="panel">
+  const card = (title, subtitle, rows) => `<section class="panel overview-lead-card">
     <div class="panel-head"><div><h2>${title} <span class="overview-count">${rows.length}</span></h2><p>${subtitle}</p></div></div>
-    ${list(rows)}</section>`;
+    <div class="overview-lead-viewport">${list(rows)}</div></section>`;
   const queue = (d.content || []).filter(x => ['draft','approved','failed'].includes(x.status)).slice(0,3);
   const events = (d.events || []).slice(0,5);
   return `${pageHeader('Обзор','Все лиды, заказы и предложения видео в одном месте.',

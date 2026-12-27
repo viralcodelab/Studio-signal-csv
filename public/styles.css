@@ -25,3 +25,13 @@ html{zoom:1.4}
 .overview-lead-copy{display:grid;gap:5px;flex:1;min-width:0;font-size:11px}
 .overview-lead-text{color:var(--muted);line-height:1.5;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 @media(max-width:900px){.overview-lead-grid,.overview-bottom{grid-template-columns:1fr}}
+/* Keep both overview cards the same size as the empty state. */
+.overview-lead-viewport{height:160px;min-height:0}
+.overview-lead-viewport>.empty-state{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:8px 12px}
+.overview-lead-viewport>.empty-state p{margin:6px auto 0}
+.overview-lead-viewport .overview-lead-list{height:100%;max-height:none;overflow-y:auto;overflow-x:hidden;overscroll-behavior-y:contain;scrollbar-width:thin;scrollbar-color:#c3cddd transparent;scrollbar-gutter:stable}
+.overview-lead-viewport .overview-lead-row{align-items:center;padding:8px 2px;gap:8px}
+.overview-lead-viewport .overview-lead-copy{gap:3px}
+.overview-lead-viewport .overview-lead-text{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.35}
+.overview-lead-viewport .mini-avatar,.overview-lead-viewport .status-badge{flex-shrink:0}
+.overview-lead-viewport .overview-lead-list:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
