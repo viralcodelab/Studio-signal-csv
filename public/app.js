@@ -195,7 +195,7 @@ async function handleAction(el) {
     input.click(); return;
   } else if (action === 'scan') {
     const done = busy(el, 'Сканирую…');
-    try { const r = await api('/api/threads/scan', {}); await reload(); toast(`Скан «${r.keyword}»: ${r.added} подходящих лидов; комментариев отправлено: ${r.autoReplies}, ошибок: ${r.autoReplyErrors}. Получено постов: ${r.rejected + r.duplicates + r.added}.`); }
+    try { const r = await api('/api/threads/scan', {}); await reload(); toast(`«${r.keyword}»: получено ${r.received}, новых ${r.added}, отсеяно ${r.rejected}, дублей ${r.duplicates}.`); }
     catch(e){ toast(e.message, true); } finally{done();}
   } else if (action === 'delete-lead') {
     if (!confirm('Удалить лид? Он больше не появится при повторном сканировании.')) return;

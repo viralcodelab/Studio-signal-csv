@@ -524,7 +524,13 @@ async function scanThreads() {
         code === 'ETIMEDOUT' || error.name === 'TimeoutError' ? 'время ожидания истекло' : error.message;
       throw new Error('Omkar API недоступен: ' + detail + (code ? ' (' + code + ')' : ''));
     }
+    if (!Array.isArray(response?.threads)) {
+      throw new Error('Omkar вернул неожиданный формат. Ожидался JSON со списком threads.');
+    }
     const posts = omkarPosts(response);
+    if (response.threads.length && !response.threads.some(thread => Array.isArray(thread?.posts))) {
+      throw new Error('Omkar вернул threads без списков posts. Проверьте формат ответа.');
+    }
     const own = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
     let added = 0, rejected = 0, duplicates = 0;
     const newLeads = [];
@@ -539,7 +545,7 @@ async function scanThreads() {
       else duplicates++;
     }
     addEvent('threads_scan', 'Omkar; фраза: ' + keyword + '; получено: ' + posts.length + '; новых: ' + added + '; отсеяно: ' + rejected + '; дубли: ' + duplicates);
-    return { added, rejected, duplicates, newLeads, searched: 1, keyword };
+    return { added, rejected, duplicates, received: posts.length, newLeads, searched: 1, keyword };
   } finally { omkarScanInProgress = false; }
 }
 
