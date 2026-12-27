@@ -524,13 +524,20 @@ let omkarScanInProgress = false;
 async function searchOmkar(base, keyword) {
   let response;
   try {
-    response = await fetchJSON(searchUrl(base, keyword), {}, 90_000);
+    const httpResponse = await fetch(searchUrl(base, keyword), { signal: AbortSignal.timeout(90_000) });
+    const body = await httpResponse.json().catch(() => null);
+    if (!httpResponse.ok || body?.error) {
+      const detail = typeof body?.error === 'string' ? body.error : body?.error?.message || body?.message || '';
+      throw new Error('HTTP ' + httpResponse.status + (detail ? ': ' + String(detail).slice(0, 350) : ''));
+    }
+    if (!body) throw new Error('Omkar вернул ответ без JSON');
+    response = body;
   } catch (error) {
     const code = error.cause?.code || error.code || '';
     const detail = code === 'ENOTFOUND' || code === 'EAI_AGAIN' ? 'имя сервиса не разрешается' :
       code === 'ECONNREFUSED' ? 'соединение отклонено, проверьте порт и запуск сервиса' :
       code === 'ETIMEDOUT' || error.name === 'TimeoutError' ? 'время ожидания истекло' : error.message;
-    throw new Error('Omkar API недоступен: ' + detail + (code ? ' (' + code + ')' : ''));
+    throw new Error('Ошибка Omkar API: ' + detail + (code ? ' (' + code + ')' : ''));
   }
   if (!Array.isArray(response?.threads)) throw new Error('Omkar вернул неожиданный формат JSON.');
   if (response.threads.length && !response.threads.some(thread => Array.isArray(thread?.posts))) {
