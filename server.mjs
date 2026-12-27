@@ -203,6 +203,10 @@ if (internalState('threads_scan_interval5_v1') !== 'done') {
   saveSettings({ scan_mode: 'interval5', auto_scan: 'true' });
   setInternalState('threads_scan_interval5_v1', 'done');
 }
+if (internalState('omkar_all_terms_interval5_v1') !== 'done') {
+  saveSettings({ scan_mode: 'interval5', auto_scan: 'true' });
+  setInternalState('omkar_all_terms_interval5_v1', 'done');
+}
 // Однократно включаем заказанное расписание и меняем старые общие запросы на поиск "монтаж".
 if (internalState('threads_video_scan_v1') !== 'done') {
   saveSettings({ auto_scan: 'true', scan_interval_minutes: '480' });
@@ -1311,7 +1315,7 @@ setInterval(() => {
   const slot = currentThreadsScanSlot();
   if (setting('auto_scan') !== 'true' || !process.env.OMKAR_API_BASE_URL || !slot || internalState('last_auto_scan_slot') === slot || omkarScanInProgress) return;
   setInternalState('last_auto_scan_slot', slot);
-  void scanThreads()
+  void scanThreads({ all: true })
     .then(result => {
       return sendScanSummary(result, { sent: 0, failed: 0 });
     })
