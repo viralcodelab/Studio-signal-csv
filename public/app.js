@@ -50,7 +50,7 @@ function leadsPage() {
     : state.leadSort === 'score-asc' ? Number(a.score || 0) - Number(b.score || 0)
     : new Date(b.created_at) - new Date(a.created_at));
   const tabs = [['all','Все'],['open','Активные'],['review','На уточнении'],['done','Отвеченные']];
-  return `${pageHeader('Лиды','Импорт публикаций из JSON и проверка лидов.',`<button class="btn" data-action="add-lead">＋ Тестовый лид</button><button class="btn" data-action="import-json">Импорт JSON</button><button class="btn btn-primary" data-action="scan">Сканировать Omkar</button>`)}
+  return `${pageHeader('Лиды','Поиск публикаций и проверка лидов.',`<button class="btn" data-action="add-lead">＋ Тестовый лид</button><button class="btn" data-action="import-json">Импорт JSON</button><button class="btn" data-action="diagnose-omkar">Проверить поиск</button><button class="btn btn-primary" data-action="scan">Сканировать Omkar</button>`)}
     <div class="lead-mode-picker"><div class="filters" aria-label="Тип поиска">
       <button class="filter-tab ${state.leadMode==='orders'?'active':''}" data-lead-mode="orders">Заказы</button>
       <button class="filter-tab ${state.leadMode==='prospects'?'active':''}" data-lead-mode="prospects">Предложить видео</button>
@@ -181,6 +181,14 @@ async function saveLead(id) {
 
 async function handleAction(el) {
   const action = el.dataset.action, id = el.dataset.id;
+  if (action === 'diagnose-omkar') {
+    const done = busy(el, 'Проверяю…');
+    try {
+      const r = await api('/api/omkar/diagnose', {});
+      alert(`Запрос «${r.keyword}»\nВеток: ${r.threads}\nПостов в ответе: ${r.raw}\nРаспознано: ${r.recognized}\nФильтры лидов не применялись.`);
+    } catch (e) { toast(e.message, true); } finally { done(); }
+    return;
+  }
   if (action === 'import-json') {
     const input = document.createElement('input');
     input.type = 'file'; input.accept = '.json,application/json';
@@ -195,7 +203,12 @@ async function handleAction(el) {
     input.click(); return;
   } else if (action === 'scan') {
     const done = busy(el, 'Сканирую…');
-    try { const r = await api('/api/threads/scan', {}); await reload(); toast(`«${r.keyword}»: получено ${r.received}, новых ${r.added}, отсеяно ${r.rejected}, дублей ${r.duplicates}.`); }
+    try {
+      const r = await api('/api/threads/scan', {}); await reload();
+      const summary = `Фраз: ${r.searched}. Получено уникальных: ${r.received}. Новых: ${r.added}. Отсеяно: ${r.rejected}. Дублей: ${r.duplicates}.`;
+      if (r.failures?.length) alert(summary + '\nОшибок запросов: ' + r.failures.length + '\n' + r.failures.map(f => f.keyword + ': ' + f.error).join('\n'));
+      else toast(summary);
+    }
     catch(e){ toast(e.message, true); } finally{done();}
   } else if (action === 'delete-lead') {
     if (!confirm('Удалить лид? Он больше не появится при повторном сканировании.')) return;

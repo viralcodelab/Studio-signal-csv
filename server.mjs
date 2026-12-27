@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { VIDEO_PROSPECT_TERMS, classifyVideoProspect } from './lead-rules.mjs';
 import { omkarPosts, searchUrl } from './omkar.mjs';
+import { searchBatch } from './omkar-batch.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -42,13 +43,14 @@ const APIFY_MONTHLY_BUDGET_USD = 5;
 const APIFY_WARNING_USD = 4;
 const APIFY_MAX_PER_SCAN_USD = 0.05;
 const MOTION_CLIENT_SEARCH_TERMS = [
-  'ищу моушн-дизайнера',
-  'заказать 3D анимацию',
-  'нужна 2D анимация',
-  'ищу студию для рекламного ролика',
-  'нужен ИИ ролик',
-  'анимация для LED экранов',
-  'нужна персонажная анимация'
+  'моушн-дизайнер',
+  '3D анимация',
+  '2D анимация',
+  'ИИ ролик',
+  'рекламный ролик',
+  'персонажная анимация',
+  'LED экран',
+  'моушн дизайн'
 ];
 const MIN_LEAD_BUDGET_RUB = 30000;
 const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Moscow';
@@ -501,8 +503,31 @@ async function refreshLongLivedTokens() {
 }
 
 
+
 let omkarScanInProgress = false;
-async function scanThreads() {
+async function searchOmkar(base, keyword) {
+  let response;
+  try {
+    response = await fetchJSON(searchUrl(base, keyword), {}, 90_000);
+  } catch (error) {
+    const code = error.cause?.code || error.code || '';
+    const detail = code === 'ENOTFOUND' || code === 'EAI_AGAIN' ? 'имя сервиса не разрешается' :
+      code === 'ECONNREFUSED' ? 'соединение отклонено, проверьте порт и запуск сервиса' :
+      code === 'ETIMEDOUT' || error.name === 'TimeoutError' ? 'время ожидания истекло' : error.message;
+    throw new Error('Omkar API недоступен: ' + detail + (code ? ' (' + code + ')' : ''));
+  }
+  if (!Array.isArray(response?.threads)) throw new Error('Omkar вернул неожиданный формат JSON.');
+  if (response.threads.length && !response.threads.some(thread => Array.isArray(thread?.posts))) {
+    throw new Error('Omkar вернул threads без списков posts.');
+  }
+  const rawCount = response.threads.reduce((count, thread) => count + (Array.isArray(thread?.posts) ? thread.posts.length : 0), 0);
+  const posts = omkarPosts(response);
+  if (rawCount && !posts.length && response.threads.some(t => Array.isArray(t?.posts) && t.posts.some(p => !p?.is_reply && !p?.is_unavailable && !p?.author?.is_private))) {
+    throw new Error('Omkar вернул записи, но формат постов не распознан.');
+  }
+  return posts;
+}
+async function scanThreads({ all = false } = {}) {
   if (omkarScanInProgress) throw new Error('Сканирование уже выполняется');
   const base = process.env.OMKAR_API_BASE_URL;
   if (!base) throw new Error('Укажите OMKAR_API_BASE_URL адрес запущенного Omkar API');
@@ -510,31 +535,25 @@ async function scanThreads() {
   const terms = mode === 'prospects' ? VIDEO_PROSPECT_TERMS : MOTION_CLIENT_SEARCH_TERMS;
   const key = 'omkar_cursor_' + mode;
   const cursor = (Number(internalState(key)) || 0) % terms.length;
-  const keyword = terms[cursor];
+  const selected = all ? terms : [terms[cursor]];
   omkarScanInProgress = true;
   try {
-    setInternalState(key, (cursor + 1) % terms.length);
-    let response;
-    try {
-      response = await fetchJSON(searchUrl(base, keyword), {}, 90_000);
-    } catch (error) {
-      const code = error.cause?.code || error.code || '';
-      const detail = code === 'ENOTFOUND' || code === 'EAI_AGAIN' ? 'имя сервиса не разрешается' :
-        code === 'ECONNREFUSED' ? 'соединение отклонено, проверьте порт и запуск сервиса' :
-        code === 'ETIMEDOUT' || error.name === 'TimeoutError' ? 'время ожидания истекло' : error.message;
-      throw new Error('Omkar API недоступен: ' + detail + (code ? ' (' + code + ')' : ''));
-    }
-    if (!Array.isArray(response?.threads)) {
-      throw new Error('Omkar вернул неожиданный формат. Ожидался JSON со списком threads.');
-    }
-    const posts = omkarPosts(response);
-    if (response.threads.length && !response.threads.some(thread => Array.isArray(thread?.posts))) {
-      throw new Error('Omkar вернул threads без списков posts. Проверьте формат ответа.');
+    if (!all) setInternalState(key, (cursor + 1) % terms.length);
+    const results = await searchBatch(selected, keyword => searchOmkar(base, keyword), 3);
+    const failures = results.filter(r => r.error).map(r => ({ keyword: r.keyword, error: r.error }));
+    if (failures.length === results.length) throw new Error(failures[0].error);
+    const unique = new Map();
+    let repeated = 0;
+    for (const result of results) {
+      for (const post of result.posts || []) {
+        if (unique.has(post.id)) repeated++;
+        else unique.set(post.id, post);
+      }
     }
     const own = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
-    let added = 0, rejected = 0, duplicates = 0;
+    let added = 0, rejected = 0, duplicates = repeated;
     const newLeads = [];
-    for (const post of posts) {
+    for (const post of unique.values()) {
       if ((own?.username && post.username.toLowerCase() === String(own.username).toLowerCase()) ||
           !post.timestamp || Date.parse(post.timestamp) < Date.now() - 7 * 86400_000 ||
           (mode === 'prospects' ? !classifyVideoProspect(post.text) : !isVideoEditingRequest(post.text))) {
@@ -544,8 +563,10 @@ async function scanThreads() {
       if (result.added) { added++; newLeads.push(post); }
       else duplicates++;
     }
-    addEvent('threads_scan', 'Omkar; фраза: ' + keyword + '; получено: ' + posts.length + '; новых: ' + added + '; отсеяно: ' + rejected + '; дубли: ' + duplicates);
-    return { added, rejected, duplicates, received: posts.length, newLeads, searched: 1, keyword };
+    const keyword = all ? 'все фразы' : selected[0];
+    addEvent('threads_scan', 'Omkar; режим: ' + mode + '; запросов: ' + selected.length + '; ошибок: ' + failures.length + '; получено уникальных: ' + unique.size + '; новых: ' + added + '; отсеяно: ' + rejected + '; дубли: ' + duplicates);
+    for (const failure of failures) addEvent('omkar_query_error', failure.keyword + ': ' + failure.error);
+    return { added, rejected, duplicates, received: unique.size, newLeads, searched: selected.length, failures, keyword };
   } finally { omkarScanInProgress = false; }
 }
 
@@ -1057,9 +1078,18 @@ async function api(req, res, url) {
     return redirect(res, auth.toString());
   }
   if (req.method === 'POST' && route === '/api/auth/disconnect') { const { provider } = await readBody(req); stmt('DELETE FROM connections WHERE provider=?').run(provider); addEvent('disconnected', provider); return json(res, 200, { ok: true }); }
+  if (req.method === 'POST' && route === '/api/omkar/diagnose') {
+    await readBody(req, 1024);
+    const base = process.env.OMKAR_API_BASE_URL;
+    if (!base) throw new Error('Укажите OMKAR_API_BASE_URL');
+    const response = await fetchJSON(searchUrl(base, 'бизнес'), {}, 90_000);
+    if (!Array.isArray(response?.threads)) throw new Error('Omkar вернул ответ без списка threads');
+    const raw = response.threads.reduce((n, thread) => n + (Array.isArray(thread?.posts) ? thread.posts.length : 0), 0);
+    return json(res, 200, { keyword: 'бизнес', threads: response.threads.length, raw, recognized: omkarPosts(response).length });
+  }
   if (req.method === 'POST' && route === '/api/threads/scan') {
     await readBody(req);
-    const result = await scanThreads().catch(async error => {
+    const result = await scanThreads({ all: true }).catch(async error => {
       addEvent('scan_error', error.message);
       await notifyScanError(error);
       throw error;
