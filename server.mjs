@@ -26,7 +26,7 @@ if (fs.existsSync(envFile)) {
 }
 const PORT = Number(process.env.PORT || 4317);
 // На Railway биндим на 0.0.0.0, локально — 127.0.0.1
-const HOST = process.env.RAILWAY_ENVIRONMENT ? '0.0.0.0' : '127.0.0.1';
+const HOST = (process.env.RAILWAY_PROJECT_ID || process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT) ? '0.0.0.0' : '127.0.0.1';
 // SQLite на persistent volume (Railway: /data, локально: ./data)
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(ROOT, 'data');
 const DB_FILE = path.join(DATA_DIR, 'app.db');
@@ -514,7 +514,16 @@ async function scanThreads() {
   omkarScanInProgress = true;
   try {
     setInternalState(key, (cursor + 1) % terms.length);
-    const response = await fetchJSON(searchUrl(base, keyword), {}, 90_000);
+    let response;
+    try {
+      response = await fetchJSON(searchUrl(base, keyword), {}, 90_000);
+    } catch (error) {
+      const code = error.cause?.code || error.code || '';
+      const detail = code === 'ENOTFOUND' || code === 'EAI_AGAIN' ? 'имя сервиса не разрешается' :
+        code === 'ECONNREFUSED' ? 'соединение отклонено, проверьте порт и запуск сервиса' :
+        code === 'ETIMEDOUT' || error.name === 'TimeoutError' ? 'время ожидания истекло' : error.message;
+      throw new Error('Omkar API недоступен: ' + detail + (code ? ' (' + code + ')' : ''));
+    }
     const posts = omkarPosts(response);
     const own = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
     let added = 0, rejected = 0, duplicates = 0;
@@ -1449,6 +1458,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Studio Signal ready at ${APP_URL}`);
-  console.log('Локальная панель привязана к 127.0.0.1. Настройте .env перед подключением аккаунтов.');
+  console.log(`HTTP listening on ${HOST}:${PORT}`);
 });
 
