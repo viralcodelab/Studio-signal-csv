@@ -10,7 +10,8 @@ import { promisify } from 'node:util';
 import { VIDEO_PROSPECT_TERMS } from './lead-rules.mjs';
 import { prospectPrompt, parseProspectReviews } from './prospect-ai.mjs';
 import { omkarPosts, searchUrl } from './omkar.mjs';
-import { searchBatch } from './omkar-batch.mjs';
+import { ORDER_TERMS, classifyOrder, statedBudget } from './orders.mjs';
+import { createStream } from './stream.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -43,28 +44,6 @@ const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
 const APIFY_MONTHLY_BUDGET_USD = 5;
 const APIFY_WARNING_USD = 4;
 const APIFY_MAX_PER_SCAN_USD = 0.05;
-const MOTION_CLIENT_SEARCH_TERMS = [
-  'моушн-дизайнер',
-  '3D анимация',
-  '2D анимация',
-  'ИИ ролик',
-  'рекламный ролик',
-  'персонажная анимация',
-  'LED экран',
-  'моушн дизайн',
-  'motion designer',
-  'моушен дизайнер',
-  'моушн анимация',
-  '3D анимация для бизнеса',
-  '2D моушн',
-  'анимация персонажей',
-  '3D ролик',
-  'рекламная анимация',
-  'анимация для экрана',
-  'ИИ видео',
-  'нейроролик',
-  'анимация логотипа'
-];
 const MIN_LEAD_BUDGET_RUB = 30000;
 const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Moscow';
 const IG_REDIRECT = process.env.INSTAGRAM_REDIRECT_URI || `${APP_URL}/oauth/instagram/callback`;
@@ -255,24 +234,7 @@ async function notifyScanError(error) {
     .replace(/[&<>]/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' })[ch]).slice(0, 1000);
   await sendTelegram('❌ <b>Ошибка сканирования Threads</b>\n' + detail);
 }
-async function sendScanSummary(scan, autoReplyResult) {
-  if (!scan.added) return;
-  const escapeHtml = value => String(value || '').replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch]);
-  const leadLines = (scan.newLeads || []).slice(0, 5).map(lead => {
-    let url = '';
-    try {
-      const parsed = new URL(lead.permalink);
-      if (parsed.protocol === 'https:' && ['threads.com', 'www.threads.com', 'threads.net', 'www.threads.net'].includes(parsed.hostname)) url = parsed.href;
-    } catch {}
-    const name = escapeHtml(lead.username ? '@' + lead.username : 'Пост Threads');
-    return (url ? '<a href="' + escapeHtml(url) + '">' + name + '</a>' : name) + ' — ' + escapeHtml(lead.text.slice(0, 120));
-  }).join('\n');
-  const autoReplies = typeof autoReplyResult === 'number' ? { sent: autoReplyResult, failed: 0 } : (autoReplyResult || { sent: 0, failed: 0 });
-  const rows = qualifiedLeadRows().filter(lead => lead.platform === 'threads');
-  const counts = { total: rows.length, awaiting: rows.filter(lead => ['new','needs_review','draft_reply'].includes(lead.status)).length };
-  const budgetLine = scan.budget ? `\nApify за цикл: $${scan.budget.spent.toFixed(2)} / $${scan.budget.limit.toFixed(2)}` : '';
-await sendTelegram(`📊 <b>Скан Threads завершён</b>\nНовых лидов в этом запуске: ${scan.added}\nВсего лидов в базе: ${counts.total || 0}\nОжидают обработки: ${counts.awaiting || 0}\nНерелевантных постов отсеяно: ${scan.rejected || 0}\nАвтокомментариев отправлено: ${autoReplies.sent}\nОшибок автоотправки: ${autoReplies.failed}${budgetLine}${leadLines ? '\n\n' + leadLines : ''}`);
-}
+
 function publicConnection(provider) {
   const c = stmt('SELECT user_id,username,expires_at,updated_at FROM connections WHERE provider=?').get(provider);
   return c ? { connected: true, ...c } : { connected: false };
@@ -402,35 +364,13 @@ async function graphGet(base, endpoint, fields, accessToken) {
   return fetchJSON(graphUrl(base, endpoint, { ...fields, access_token: accessToken }));
 }
 function normalizeText(s) { return String(s || '').toLocaleLowerCase('ru').replace(/https?:\/\/\S+/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' '); }
-function rubleBudget(text) {
-  const body = String(text || '').replace(/\u00a0/g, ' ');
-  const amounts = /(\d{1,3}(?: \d{3})+|\d+(?:[.,]\d+)?)\s*(тыс\.?|тысяч(?:а|и)?|[кk])?\s*(?:[–—-]\s*(\d{1,3}(?: \d{3})+|\d+(?:[.,]\d+)?)\s*(тыс\.?|тысяч(?:а|и)?|[кk])?\s*)?(₽|руб(?:лей|ля|ль)?\.?|р\.?(?!\p{L})|RUB)(?!\p{L})/giu;
-  const value = (n, unit) => Number(n.replace(/ /g, '').replace(/([.,])(\d{3})$/, '$2').replace(',', '.')) * (unit ? 1000 : 1);
-  const found = [];
-  for (const match of body.matchAll(amounts)) {
-    const before = body.slice(Math.max(0, match.index - 35), match.index);
-    if (/(?:до|не\s+более|максимум)\s*$/iu.test(before)) continue;
-    if (/^\s*(?:за\s+(?:секунд|минут|час|кадр)|\/(?:сек|мин|час|кадр))/iu.test(body.slice(match.index + match[0].length))) continue;
-    const minimum = value(match[1], match[2] || match[4]);
-    if (Number.isFinite(minimum) && minimum > 0) found.push({ minimum, label: match[0].trim(), explicit: /бюджет|выдел|смет|за\s+проект/iu.test(before) });
-  }
-  return found.find(x => x.explicit) || found[0] || null;
-}
-function isVideoEditingRequest(text) {
-  const body = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!body) return false;
-  const videoService = /(?:моушн|моушен|motion\s*(?:design|animation)|(?:2d|3d|2д|3д)[\s-]*(?:анимац|мульт|моушн|моушен)|персонажн\w*\s+анимац|(?:ии|ai)[\s-]*(?:ролик|видео|анимац)|(?:ролик|видео|анимац).{0,35}(?:ии\b|нейросет|led|л[еэ]д)|(?:led|л[еэ]д)[\s-]*(?:экран|панел)|рекламн\w*\s+(?:ролик|анимац)|видеоролик|видеомонтаж|монтаж\s+(?:видео|ролик|рилс|reels)|(?:видео|ролик|рилс|reels|shorts)\s+(?:для|на|под))/iu.test(body);
-  const buyerIntent = /(?:ищу|ищем|нужен|нужна|нужно|нужны|требуется|требуются|заказать|закажу|куплю|ищет|посоветуйте|кто\s+(?:может|умеет|сделает|смонтирует)|есть\s+задач|ищем\s+(?:исполнител|подрядчик|специалист|студию|команду))/iu.test(body);
-  const sellerPromo = /(?:ищу\s+(?:заказ(?:ы|ов)?|клиент(?:а|ов)?|работу)|принимаю\s+заказ|беру\s+заказ|ищу\s+клиентов|пакет(?:ы)?\s+reels|мой\s+прайс|портфолио|услуги\s+(?:монтажа|анимации)|(?:монтирую|смонтирую|делаю|создаю)\s+(?:видео|ролики|reels|рилс|анимаци)|монтаж\s+от\s+\d|от\s+\d[\d\s]*(?:₽|руб|р\b).{0,50}(?:ролик|reels|монтаж)|кому\s+(?:нужен|нужна|нужно|нужны).{0,90}(?:пишите|напишите|обращайтесь))/iu.test(body);
-  const unrelated = /(?:ваканси|зарплат|ищу\s+работу|резюме|курсы?|обучени|репетитор|экзамен|сдам\s+квартир|сниму\s+квартир|ищу\s+(?:мужа|жену|спонсор)|познаком(?:иться|люсь)|гипсокартон|ремонт\s+квартир|строительств|монтаж\s+(?:мебел|окон|двер|кухн|кондиционер|сантехн|электрик)|сборк[аеи]\s+мебел)/iu.test(body);
-  return videoService && buyerIntent && !sellerPromo && !unrelated && (rubleBudget(body)?.minimum || 0) >= MIN_LEAD_BUDGET_RUB;
-}
+function isVideoEditingRequest(text) { return Boolean(classifyOrder(text, MIN_LEAD_BUDGET_RUB)); }
 function extractQualification(text, timestamp) {
   const t = text.toLocaleLowerCase('ru');
   const ageHours = Math.max(0, (Date.now() - new Date(timestamp || now()).getTime()) / 3_600_000);
   const freshness = Math.max(0, Math.round(25 - ageHours / 4));
   const needMatch = text.match(/(?:нужен|нужна|нужно|ищу|интересует|требуется|хочу|посоветуйте|подскажите|кто\s+(?:может|умеет))\s+[^.!?\n]{2,100}/iu);
-  const budgetMatch = rubleBudget(text);
+  const budgetMatch = statedBudget(text);
   const timingMatch = text.match(/(?:срочно|сегодня|на этой неделе|на следующей неделе|через\s+недел|в течение\s+\d+\s*(?:дн|нед|мес)|до\s+(?:конца|\d|понедельник|вторник|среды|четверга|пятницы|субботы|воскресенья|пн|вт|ср|чт|пт|сб|вс)|к\s+\d{1,2})[^.!?\n]*/iu);
   let score = freshness;
   if (needMatch) score += 25;
@@ -501,7 +441,7 @@ function addLead(item, platform = 'threads', kind = 'orders', aiReview = null) {
 function qualifiedLeadRows() {
   return stmt("SELECT * FROM leads ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'needs_review' THEN 1 ELSE 2 END,score DESC,created_at DESC")
     .all().filter(lead => lead.kind === 'prospects' ? String(lead.reason).startsWith('Проверено ИИ: ') : isVideoEditingRequest(lead.text))
-    .map(lead => ({ ...lead, budget: lead.kind === 'prospects' ? '' : rubleBudget(lead.text)?.label || '' }));
+    .map(lead => ({ ...lead, budget: lead.kind === 'prospects' ? '' : statedBudget(lead.text)?.label || '' }));
 }
 
 async function exchangeThreads(code) {
@@ -565,11 +505,12 @@ async function refreshLongLivedTokens() {
 
 
 
-let omkarScanInProgress = false;
-async function searchOmkar(base, keyword) {
+async function searchOmkar(base, keyword, sort = 'recent') {
   let response;
   try {
-    const httpResponse = await fetch(searchUrl(base, keyword), { signal: AbortSignal.timeout(90_000) });
+    const url = searchUrl(base, keyword);
+    url.searchParams.set('sort', sort);
+    const httpResponse = await fetch(url, { signal: AbortSignal.timeout(150_000) });
     const body = await httpResponse.json().catch(() => null);
     if (!httpResponse.ok || body?.error) {
       const detail = typeof body?.error === 'string' ? body.error : body?.error?.message || body?.message || '';
@@ -595,56 +536,87 @@ async function searchOmkar(base, keyword) {
   }
   return posts;
 }
-async function scanThreads({ all = false } = {}) {
-  if (omkarScanInProgress) throw new Error('Сканирование уже выполняется');
+// Официальный поиск Threads: включается THREADS_SEARCH_SOURCE=official после одобрения threads_keyword_search.
+const OFFICIAL = process.env.THREADS_SEARCH_SOURCE === 'official';
+async function searchOfficial(keyword) {
+  const since = Math.floor(Date.now() / 1000) - 3 * 86400;
+  const data = await graphGet(THREADS_GRAPH, 'keyword_search',
+    { q: keyword, search_type: 'RECENT', since, limit: 50, fields: 'id,text,permalink,timestamp,username,is_reply' }, tokenFor('threads'));
+  return (data.data || []).filter(p => p.text && p.permalink && !p.is_reply)
+    .map(p => ({ id: String(p.id), text: p.text, username: p.username || '', permalink: p.permalink, timestamp: p.timestamp }));
+}
+
+const MAX_AGE_HOURS = { orders: Number(process.env.LEAD_MAX_AGE_HOURS) || 24, prospects: 72 };
+const escapeTg = value => String(value || '').replace(/[&<>"]/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' })[ch]);
+const hourly = { since: Date.now(), queries: 0, received: 0, added: 0 };
+
+async function announceLead(post, mode) {
+  const lead = stmt("SELECT * FROM leads WHERE platform='threads' AND external_id=?").get(String(post.id));
+  if (!lead) return;
+  let reply = '';
+  try { reply = await draftReply(lead); }
+  catch (error) { addEvent('draft_error', error.message); }
+  if (reply) stmt("UPDATE leads SET reply_draft=?,draft_attempted_at=?,updated_at=? WHERE id=?").run(reply, now(), now(), lead.id);
+  const code = String(post.permalink).match(/\/(?:post|t)\/([A-Za-z0-9_-]+)/)?.[1];
+  let link = post.permalink;
+  if (code && reply) {
+    const intent = new URL('https://www.threads.com/intent/post');
+    intent.searchParams.set('reply_post_shortcode', code);
+    intent.searchParams.set('text', reply);
+    link = intent.toString();
+  }
+  const minutes = Math.max(0, Math.round((Date.now() - Date.parse(post.timestamp)) / 60_000));
+  const budget = mode === 'orders' ? statedBudget(post.text)?.label || 'не указан' : 'неизвестен';
+  await sendTelegram(`${mode === 'orders' ? '🔥 <b>Заказ</b>' : '🎬 <b>Кому предложить ролик</b>'} · ${minutes} мин назад · бюджет: ${escapeTg(budget)}\n` +
+    `@${escapeTg(post.username)}: ${escapeTg(post.text.slice(0, 600))}\n\n` +
+    (reply ? `<code>${escapeTg(reply)}</code>\n\n<a href="${escapeTg(link)}">Ответить в Threads</a> · ` : '') +
+    `<a href="${escapeTg(post.permalink)}">Открыть пост</a>`);
+}
+
+async function runSearch({ term, mode }, runs) {
   const base = process.env.OMKAR_API_BASE_URL;
-  if (!base) throw new Error('Укажите OMKAR_API_BASE_URL адрес запущенного Omkar API');
-  const mode = setting('lead_scan_mode') === 'prospects' ? 'prospects' : 'orders';
-  const terms = mode === 'prospects' ? VIDEO_PROSPECT_TERMS : MOTION_CLIENT_SEARCH_TERMS;
-  const key = 'omkar_cursor_' + mode;
-  const cursor = (Number(internalState(key)) || 0) % terms.length;
-  const selected = all ? terms : [terms[cursor]];
-  omkarScanInProgress = true;
-  try {
-    if (!all) setInternalState(key, (cursor + 1) % terms.length);
-    const results = await searchBatch(selected, keyword => searchOmkar(base, keyword), 3, {
-      stopOnError: message => /HTTP (?:500|502).*(?:ThreadsUpstreamError|search\/posts).*returned no data/i.test(message)
-    });
-    const failures = results.filter(r => r.error).map(r => ({ keyword: r.keyword, error: r.error }));
-    const skipped = results.filter(r => r.skipped).length;
-    if (failures.length && failures.length + skipped === results.length) throw new Error(failures[0].error);
-    const unique = new Map();
-    let repeated = 0;
-    for (const result of results) {
-      for (const post of result.posts || []) {
-        if (unique.has(post.id)) repeated++;
-        else unique.set(post.id, post);
-      }
-    }
-    const own = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
-    let added = 0, rejected = 0, duplicates = repeated;
-    const newLeads = [];
-    const candidates = [];
-    for (const post of unique.values()) {
-      if ((own?.username && post.username.toLowerCase() === String(own.username).toLowerCase()) ||
-          !post.timestamp || Date.parse(post.timestamp) < Date.now() - 7 * 86400_000 ||
-          (mode === 'orders' && !isVideoEditingRequest(post.text))) {
-        rejected++; continue;
-      }
-      candidates.push(post);
-    }
-    const reviews = mode === 'prospects' ? await reviewProspects(candidates) : new Map();
-    for (const post of candidates) {
-      if (mode === 'prospects' && !reviews.get(post)?.accept) { rejected++; continue; }
-      const result = addLead(post, 'threads', mode, reviews.get(post));
-      if (result.added) { added++; newLeads.push(post); }
-      else duplicates++;
-    }
-    const keyword = all ? 'все фразы' : selected[0];
-    addEvent('threads_scan', 'Omkar; режим: ' + mode + '; запросов: ' + (selected.length - skipped) + '; пропущено из-за сбоя: ' + skipped + '; ошибок: ' + failures.length + '; получено уникальных: ' + unique.size + '; новых: ' + added + '; отсеяно: ' + rejected + '; дубли: ' + duplicates);
-    for (const failure of failures) addEvent('omkar_query_error', failure.keyword + ': ' + failure.error);
-    return { added, rejected, duplicates, received: unique.size, newLeads, searched: selected.length - skipped, skipped, failures, keyword };
-  } finally { omkarScanInProgress = false; }
+  // Каждый третий проход — «популярные»: иногда «свежие» без входа в аккаунт пусты.
+  const posts = OFFICIAL ? await searchOfficial(term) : await searchOmkar(base, term, runs % 3 === 2 ? 'top' : 'recent');
+  const own = stmt('SELECT username FROM connections WHERE provider=?').get('threads')?.username?.toLowerCase();
+  const candidates = posts.filter(post => post.username.toLowerCase() !== own &&
+    Date.parse(post.timestamp) >= Date.now() - MAX_AGE_HOURS[mode] * 3_600_000 &&
+    (mode !== 'orders' || isVideoEditingRequest(post.text)) &&
+    !stmt("SELECT 1 FROM leads WHERE platform='threads' AND external_id=?").get(String(post.id)));
+  const reviews = mode === 'prospects' ? await reviewProspects(candidates) : new Map();
+  const newLeads = [];
+  for (const post of candidates) {
+    if (mode === 'prospects' && !reviews.get(post)?.accept) continue;
+    if (addLead(post, 'threads', mode, reviews.get(post)).added) newLeads.push(post);
+  }
+  for (const post of newLeads) await announceLead(post, mode);
+  hourly.queries++; hourly.received += posts.length; hourly.added += newLeads.length;
+  if (newLeads.length) addEvent('threads_scan', `«${term}»: новых лидов ${newLeads.length}`);
+  if (Date.now() - hourly.since >= 3_600_000) {
+    addEvent('threads_scan', `За час: запросов ${hourly.queries}, получено постов ${hourly.received}, новых лидов ${hourly.added}`);
+    Object.assign(hourly, { since: Date.now(), queries: 0, received: 0, added: 0 });
+  }
+  return { added: newLeads.length, rejected: posts.length - newLeads.length, duplicates: 0, received: posts.length, newLeads, searched: 1, skipped: 0, failures: [], keyword: term };
+}
+
+const stream = createStream({
+  jobs: [
+    ...ORDER_TERMS.map(term => ({ term, mode: 'orders', weight: 2 })),
+    ...VIDEO_PROSPECT_TERMS.map(term => ({ term, mode: 'prospects', weight: 1 }))
+  ].filter(job => job.mode === 'orders' || aiProviderStatus().configured),
+  run: runSearch,
+  enabled: () => setting('auto_scan') === 'true' && (OFFICIAL || Boolean(process.env.OMKAR_API_BASE_URL)),
+  // официальный лимит 2200 запросов в сутки = не чаще раза в 40 с
+  minGap: Math.max(OFFICIAL ? 40 : 15, Number(process.env.SCAN_GAP_SECONDS) || 45),
+  maxGap: 600,
+  onError: error => { addEvent('auto_scan_error', error.message); void notifyScanError(error); }
+});
+
+async function scanThreads() {
+  const { lastError, nextAt } = stream.status();
+  if (lastError && Date.now() < nextAt) throw new Error(`Поиск на паузе ещё ${Math.ceil((nextAt - Date.now()) / 1000)} с: ${lastError}`);
+  const result = await stream.step({ force: true });
+  if (!result) throw new Error('Запрос уже выполняется, подождите несколько секунд');
+  return result;
 }
 
 async function draftReply(lead) {
@@ -661,16 +633,13 @@ async function draftReply(lead) {
   }
   if (!aiProviderStatus().configured) {
     const qualification = extractQualification(lead.text, lead.created_at);
-    const options = !qualification.budget
-      ? ['Здравствуйте! Поможем с видеомонтажом. Какой формат ролика и бюджет вы рассматриваете? Напишите нам в личные сообщения — обсудим задачу.', 'Здравствуйте! Мы занимаемся монтажом видео. Подскажите, пожалуйста, какой объём работы и бюджет планируете? Можно написать нам в личку.']
-      : !qualification.timing
-        ? ['Здравствуйте! Можем обсудить монтаж ролика. К какому сроку он вам нужен? Напишите нам в личные сообщения — уточним детали.', 'Здравствуйте! Подскажите, пожалуйста, к какой дате нужен готовый ролик? Будем рады обсудить задачу в личке.']
-        : ['Здравствуйте! Мы занимаемся видеомонтажом. Напишите нам в личные сообщения — обсудим стиль и детали ролика.', 'Здравствуйте! Готовы обсудить ваш ролик. Напишите нам в личку, чтобы подобрать формат и договориться о деталях.'];
+    const options = ['Здравствуйте! Мы студия 2D/3D-анимации и ИИ-роликов, можем взяться за вашу задачу. Показать примеры работ?',
+      'Добрый день! Делаем моушн, 2D/3D и ИИ-видео. Расскажете, какой ролик нужен и к какому сроку? Покажем похожие работы.'];
     const hash = crypto.createHash('sha256').update(String(lead.external_id || lead.id)).digest().readUInt32BE(0);
     return options[hash % options.length];
   }
   const recentReplies = stmt("SELECT sent_reply FROM leads WHERE sent_reply<>'' ORDER BY updated_at DESC LIMIT 8").all().map(row => row.sent_reply).filter(Boolean);
-  const prompt = `Составь короткий естественный ответ-комментарий на русском к посту Threads от моушн-студии, которая делает видеомонтаж. Вежливо предложи написать нам в личные сообщения, чтобы обсудить работу. Не утверждай, что знаешь бюджет, сроки или детали, если этого нет в посте. Если информации не хватает, задай один конкретный вопрос. Без давления и спама. Не копируй формулировки предыдущих ответов. До 240 символов.\nКонтекст бренда: ${brief || 'моушн-студия, видеомонтаж и анимация'}\nНе повторяй эти недавние комментарии: ${recentReplies.join(' | ') || 'пока нет'}\nПост: ${lead.text}`;
+  const prompt = `Составь короткий естественный ответ-комментарий на русском к посту Threads от студии 2D/3D-анимации, моушна и ИИ-роликов. Вежливо предложи написать нам в личные сообщения, чтобы обсудить работу. Не утверждай, что знаешь бюджет, сроки или детали, если этого нет в посте. Если информации не хватает, задай один конкретный вопрос. Без давления и спама. Не копируй формулировки предыдущих ответов. До 240 символов.\nКонтекст бренда: ${brief || 'моушн-студия: 2D/3D-анимация и ИИ-ролики'}\nНе повторяй эти недавние комментарии: ${recentReplies.join(' | ') || 'пока нет'}\nПост: ${lead.text}`;
   const out = await generateText(prompt, 120);
   if (!out) throw new Error('ИИ не вернул текст ответа');
   return out.trim().replace(/^"|"$/g, '').slice(0, 500);
@@ -1166,14 +1135,9 @@ async function api(req, res, url) {
   }
   if (req.method === 'POST' && route === '/api/threads/scan') {
     await readBody(req);
-    const result = await scanThreads({ all: true }).catch(async error => {
-      addEvent('scan_error', error.message);
-      await notifyScanError(error);
-      throw error;
-    });
+    const result = await scanThreads();
     result.autoReplies = 0;
     result.autoReplyErrors = 0;
-    await sendScanSummary(result, { sent: 0, failed: 0 });
     return json(res, 200, result);
   }
   if (req.method === 'POST' && route === '/api/analytics/refresh') return json(res, 200, await refreshInsights());
@@ -1358,44 +1322,7 @@ async function scheduledWorker() {
   } catch (e) { addEvent('worker_error', e.message); }
 }
 setInterval(() => { void scheduledWorker(); void refreshLongLivedTokens(); }, 60_000).unref();
-function currentThreadsScanSlot(date = new Date()) {
-  if (setting('scan_mode') === 'interval15') {
-    return 'interval15|' + Math.floor(date.getTime() / 900_000);
-  }
-  if (setting('scan_mode') === 'interval5') {
-    return 'interval5|' + Math.floor(date.getTime() / 300_000);
-  }
-  if (setting('scan_mode') === 'interval10') {
-    return 'interval10|' + Math.floor(date.getTime() / 600_000);
-  }
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
-    timeZone: setting('scan_timezone'), year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
-  }).formatToParts(date).map(part => [part.type, part.value]));
-  const time = `${parts.hour}:${parts.minute}`;
-  if (!['scan_time_1', 'scan_time_2', 'scan_time_3'].some(key => setting(key) === time)) return '';
-  return `${setting('scan_timezone')}|${parts.year}-${parts.month}-${parts.day}T${time}`;
-}
-setInterval(() => {
-  const slot = currentThreadsScanSlot();
-  if (setting('auto_scan') !== 'true' || !process.env.OMKAR_API_BASE_URL || !slot || internalState('last_auto_scan_slot') === slot || omkarScanInProgress) return;
-  setInternalState('last_auto_scan_slot', slot);
-  void scanThreads({ all: true })
-    .then(result => {
-      return sendScanSummary(result, { sent: 0, failed: 0 });
-    })
-    .catch(e => {
-      if (e.code === 'APIFY_BUDGET_LIMIT') {
-        if (internalState('apify_limit_cycle') !== e.cycle) {
-          setInternalState('apify_limit_cycle', e.cycle);
-          addEvent('auto_scan_budget_limit', e.message);
-        }
-        return;
-      }
-      addEvent('auto_scan_error', e.message);
-      void notifyScanError(e);
-    });
-}, 15_000).unref();
+setInterval(() => { void stream.step().catch(() => {}); }, 5_000).unref();
 
 /** Недельный генератор контента: Пн/Ср/Пт в 10:00 локального времени */
 let lastWeeklyGen = 0;
