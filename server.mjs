@@ -144,7 +144,7 @@ const defaults = {
   lead_scan_mode: 'orders',
   scan_interval_minutes: '480',
   auto_scan: 'true',
-  scan_mode: 'interval5',
+  scan_mode: 'interval15',
   scan_time_1: '09:00',
   scan_time_2: '14:00',
   scan_time_3: '19:00',
@@ -186,7 +186,7 @@ function setInternalState(key, value) {
 }
 function saveSettings(patch) {
   if (Object.hasOwn(patch, 'lead_scan_mode') && !['orders','prospects'].includes(String(patch.lead_scan_mode))) throw new Error('Неизвестный режим поиска.');
-  if (Object.hasOwn(patch, 'scan_mode') && !['interval5', 'interval10', 'daily'].includes(String(patch.scan_mode))) throw new Error('Выберите режим сканирования.');
+  if (Object.hasOwn(patch, 'scan_mode') && !['interval5', 'interval10', 'interval15', 'daily'].includes(String(patch.scan_mode))) throw new Error('Выберите режим сканирования.');
   const scheduleKeys = ['scan_time_1', 'scan_time_2', 'scan_time_3', 'scan_timezone'];
   if (scheduleKeys.some(key => Object.hasOwn(patch, key))) {
     const times = scheduleKeys.slice(0, 3).map(key => String(patch[key] ?? setting(key)));
@@ -207,6 +207,10 @@ if (internalState('threads_scan_interval5_v1') !== 'done') {
 if (internalState('omkar_all_terms_interval5_v1') !== 'done') {
   saveSettings({ scan_mode: 'interval5', auto_scan: 'true' });
   setInternalState('omkar_all_terms_interval5_v1', 'done');
+}
+if (internalState('omkar_interval15_v1') !== 'done') {
+  saveSettings({ scan_mode: 'interval15' });
+  setInternalState('omkar_interval15_v1', 'done');
 }
 // Однократно включаем заказанное расписание и меняем старые общие запросы на поиск "монтаж".
 if (internalState('threads_video_scan_v1') !== 'done') {
@@ -1355,6 +1359,9 @@ async function scheduledWorker() {
 }
 setInterval(() => { void scheduledWorker(); void refreshLongLivedTokens(); }, 60_000).unref();
 function currentThreadsScanSlot(date = new Date()) {
+  if (setting('scan_mode') === 'interval15') {
+    return 'interval15|' + Math.floor(date.getTime() / 900_000);
+  }
   if (setting('scan_mode') === 'interval5') {
     return 'interval5|' + Math.floor(date.getTime() / 300_000);
   }
